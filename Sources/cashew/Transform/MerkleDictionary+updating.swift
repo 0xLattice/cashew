@@ -180,7 +180,9 @@ struct UpdateWalk<H: RadixHeader> {
                 }
             } else {
                 var inserts: [Entry] = []
-                for var entry in entries[start..<end] where try absent(&entry, change) { inserts.append(entry) }
+                for var entry in entries[start..<end] {
+                    if try absent(&entry, change) { inserts.append(entry) }
+                }
                 if !inserts.isEmpty {
                     children[char] = try build(inserts[...], at: offset)
                     changed = true

@@ -130,7 +130,8 @@ struct UpdateWalk<H: RadixHeader> {
 
     func loaded(_ header: H) async throws -> N {
         guard header.encryptionInfo == nil else { throw TransformErrors.transformFailed("updating an encrypted node") }
-        let node = if let node = header.node { node } else { try await header.fetchAndDecodeNode(fetcher: fetcher) }
+        let node: N
+        if let loaded = header.node { node = loaded } else { node = try await header.fetchAndDecodeNode(fetcher: fetcher) }
         guard node.prefix.utf8.allSatisfy(Self.isPrintableASCII) else { throw TransformErrors.transformFailed("prefix '\(node.prefix)' is not printable ASCII") }
         return node
     }
@@ -224,10 +225,9 @@ struct UpdateWalk<H: RadixHeader> {
             // entries are applied to the head the split makes.
             let tail = try hashed(N(prefix: String(decoding: prefix[split...], as: UTF8.self), value: node.value, children: node.children))
             let head = N(prefix: String(decoding: prefix[..<split], as: UTF8.self), value: nil, children: [Character(Unicode.Scalar(prefix[split])): tail])
-            return switch try await update(head, entries, at: offset, change) {
-            case .same: .node(head)
-            case let outcome: outcome
-            }
+            let outcome = try await update(head, entries, at: offset, change)
+            if case .same = outcome { return .node(head) }
+            return outcome
         }
 
         var value = node.value

@@ -24,12 +24,11 @@ struct UpdatingTests {
         }
     }
 
-    /// Few characters, so keys share prefixes and nodes split and merge;
-    /// two of them are not ASCII.
-    static let alphabet: [Character] = ["a", "b", "c", "é", "ß"]
+    /// Few characters, so keys share prefixes and nodes split and merge.
+    static let alphabet: [Character] = ["a", "b", "c", "d"]
 
     static func key(_ rng: inout SplitMix) -> String {
-        String((0..<Int.random(in: 1...5, using: &rng)).map { _ in alphabet.randomElement(using: &rng)! })
+        String((0..<Int.random(in: 1...6, using: &rng)).map { _ in alphabet.randomElement(using: &rng)! })
     }
 
     /// Every CID in the dictionary, counted, with every node fetched.
@@ -61,12 +60,14 @@ struct UpdatingTests {
         return try #require(try proven.transform(transforms: transforms))
     }
 
-    @Test("Matches proof and transform on random tries and writes", arguments: 0..<2000)
+    /// Odd seeds write mostly deletes, so nodes merge often.
+    @Test("Matches proof and transform on random tries and writes", arguments: 0..<4000)
     func matchesProofAndTransform(seed: Int) async throws {
         var rng = SplitMix(state: UInt64(seed))
+        let deleting = seed % 2 == 1
         var start = Dict()
         var present: [String: UInt64] = [:]
-        for _ in 0..<Int.random(in: 0...40, using: &rng) {
+        for _ in 0..<Int.random(in: 0...(deleting ? 60 : 40), using: &rng) {
             let key = Self.key(&rng)
             if present[key] != nil { continue }
             let value = UInt64.random(in: 1...9, using: &rng)
@@ -86,7 +87,7 @@ struct UpdatingTests {
             let holds = present[key] != nil
             let lawful = Int.random(in: 0..<8, using: &rng) != 0
             let value = UInt64.random(in: 1...9, using: &rng)
-            switch (holds == lawful, Int.random(in: 0..<3, using: &rng)) {
+            switch (holds == lawful, Int.random(in: 0..<(deleting ? 10 : 3), using: &rng)) {
             case (true, 0): ops[key] = .keep
             case (true, 1): ops[key] = .update(value)
             case (true, _): ops[key] = .delete
@@ -127,6 +128,15 @@ struct UpdatingTests {
                 if change != 0 { changes[cid] = change }
             }
             #expect(update.cidChanges == changes, "seed \(seed)")
+            let reversed = try await root.updating(keys: ops.keys.sorted().reversed(), fetcher: fetcher) { key, _ in
+                switch ops[key]! {
+                case .keep: .keep
+                case .insert(let value): .insert(value)
+                case .update(let value): .update(value)
+                case .delete: .delete
+                }
+            }
+            #expect(reversed.header.rawCID == update.header.rawCID, "seed \(seed): key order changes nothing")
         case (.success, .failure(let error)):
             Issue.record("seed \(seed): proof and transform accept \(ops), updating throws \(error)")
         case (.failure(let error), .success):
@@ -152,6 +162,24 @@ struct UpdatingTests {
         await #expect(throws: ProofErrors.self) {
             _ = try await root.updating(keys: [""], fetcher: TestStoreFetcher()) { _, _ in .insert(1) }
         }
+    }
+
+    /// Bytes are compared one for one only where each is a Character of
+    /// its own: printable ASCII. "\r\n" is one Character of two bytes.
+    @Test("A key that is not printable ASCII is refused", arguments: ["\u{E9}", "a\r\n", "\t"])
+    func nonPrintableKeyThrows(key: String) async throws {
+        let root = try Root(node: try Dict().inserting(key: "abc", value: 1))
+        await #expect(throws: TransformErrors.self) {
+            _ = try await root.updating(keys: [key], fetcher: TestStoreFetcher()) { _, _ in .insert(2) }
+        }
+    }
+
+    @Test("The empty key given twice is read once")
+    func emptyKeyOnce() async throws {
+        let root = try Root(node: try Dict().inserting(key: "abc", value: 1))
+        var reads = 0
+        _ = try await root.updating(keys: ["", ""], fetcher: TestStoreFetcher()) { _, _ in reads += 1; return .keep }
+        #expect(reads == 1)
     }
 
     @Test("Keys left as they are leave the dictionary as it is")

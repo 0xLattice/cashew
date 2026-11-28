@@ -303,8 +303,14 @@ children. It gives the trie `transform` gives for the same writes. It refuses
 what `proof` refuses, with the same `ProofErrors.invalidProofType`: an insert on
 a key that holds a value, an update or delete on one that holds none, and any
 write to the empty key. `cidChanges` nets, per CID, how many more times the CID
-appears in the new trie than in the old one. It takes flat keys only, with no
-nested dictionaries, and refuses encrypted nodes.
+appears in the new trie than in the old one.
+
+Keys are compared byte for byte. The walk sorts them once, so the keys beneath
+any node are one run of the sorted list, and the order the caller gives them in
+changes nothing. That needs each byte to be a `Character` of its own, which
+printable ASCII (`0x20`...`0x7E`) is: any other key is refused, and so is
+reaching a node whose prefix holds any other byte. It takes flat keys only, with no nested
+dictionaries, and refuses encrypted nodes.
 
 ## The query language
 

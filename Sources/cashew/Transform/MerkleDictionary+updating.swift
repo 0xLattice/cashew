@@ -23,80 +23,69 @@ public struct DictionaryUpdate<H: Header>: Sendable {
 }
 
 public extension Header where NodeType: MerkleDictionary {
-    /// Reads and writes `keys` in one walk of the trie. For each distinct key,
-    /// `change` is given the value the key holds (nil when absent) and
-    /// returns what to do with it; it is called once per key, in no
-    /// particular order. Only the nodes on the keys' paths are read: a node
-    /// not loaded is fetched once, when the walk reaches it, and every node
-    /// the update changes is hashed once, after its children. The result is
-    /// the dictionary `transform` gives for the same writes, and the walk
-    /// throws `ProofErrors.invalidProofType` where the `proof` that precedes
-    /// a `transform` throws: an insert on a key that holds a value, an update
-    /// or delete on one that holds none, any write to the empty key. An encrypted node is refused
-    /// (`TransformErrors.transformFailed`).
+    /// Reads and writes `keys` in one walk of the trie. For each distinct
+    /// key, `change` is given the value the key holds (nil when absent) and
+    /// returns what to do with it; it is called once per key. The walk goes
+    /// down the keys' paths once, fetching a node only when it reaches one
+    /// that is not loaded, and hashes each node it changes once, after its
+    /// children. The result is the dictionary `transform` gives for the same
+    /// writes, and the walk throws `ProofErrors.invalidProofType` where the
+    /// `proof` that precedes a `transform` throws: an insert on a key that
+    /// holds a value, an update or delete on one that holds none, any write
+    /// to the empty key.
+    ///
+    /// Keys are compared byte for byte, so they must be printable ASCII
+    /// (0x20...0x7E), and so must the dictionary's: a key that is not is refused
+    /// (`TransformErrors.invalidKey`), and so is reaching a node whose prefix
+    /// is not, or an encrypted node (`TransformErrors.transformFailed`).
     func updating(
         keys: some Sequence<String>,
         fetcher: Fetcher,
         _ change: (String, NodeType.ValueType?) throws -> KeyChange<NodeType.ValueType>
     ) async throws -> DictionaryUpdate<Self> {
         typealias Walk = UpdateWalk<NodeType.ChildType>
-        var seen = Set<String>()
         var entries: [Walk.Entry] = []
-        for key in keys where seen.insert(key).inserted {
+        var readEmpty = false
+        for key in keys {
             if key.isEmpty {
+                if readEmpty { continue }
+                readEmpty = true
                 // No entry lives at the empty key: it reads as absent, and
                 // only leaving it so is allowed.
                 guard case .keep = try change(key, nil) else { throw ProofErrors.invalidProofType("proof on the empty key") }
                 continue
             }
-            entries.append(Walk.Entry(key: key))
+            let bytes = Array(key.utf8)
+            guard bytes.allSatisfy(Walk.isPrintableASCII) else { throw TransformErrors.invalidKey("key '\(key)' is not printable ASCII") }
+            entries.append(Walk.Entry(key: key, bytes: bytes))
         }
+        // Sorted, the keys beneath any node are one run, grouped by the
+        // byte that picks the child.
+        entries.sort { $0.bytes.lexicographicallyPrecedes($1.bytes) }
+        var distinct: [Walk.Entry] = []
+        distinct.reserveCapacity(entries.count)
+        for entry in entries where distinct.last?.bytes != entry.bytes { distinct.append(entry) }
+        entries = distinct
         guard !entries.isEmpty else { return DictionaryUpdate(header: self, cidChanges: [:]) }
         guard encryptionInfo == nil else { throw TransformErrors.transformFailed("updating an encrypted dictionary") }
         let dictionary: NodeType
         if let node { dictionary = node } else { dictionary = try await fetchAndDecodeNode(fetcher: fetcher) }
 
-        var ledger = UpdateLedger()
+        var walk = Walk(fetcher: fetcher)
         var children = dictionary.children
-        var changed = false
-        for (char, group) in Walk.grouped(entries, at: 0) {
-            if let child = children[char] {
-                switch try await Walk.update(child, group, offset: 0, fetcher: fetcher, change, &ledger) {
-                case .same: continue
-                case .header(let updated): children[char] = updated
-                case .gone: children[char] = nil
-                }
-            } else {
-                let inserts = try Walk.absent(group, change, &ledger)
-                if inserts.isEmpty { continue }
-                children[char] = try Walk.build(inserts, offset: 0, &ledger)
-            }
-            changed = true
+        guard try await walk.update(&children, entries[...], at: 0, change) else {
+            return DictionaryUpdate(header: self, cidChanges: [:])
         }
-        guard changed else { return DictionaryUpdate(header: self, cidChanges: [:]) }
-        let updated = try Self(node: NodeType(children: children, count: dictionary.count + ledger.count))
-        ledger.replaced(rawCID)
-        ledger.created(updated.rawCID)
-        return DictionaryUpdate(header: updated, cidChanges: ledger.net)
+        let updated = try Self(node: NodeType(children: children, count: dictionary.count + walk.count))
+        walk.replaced(rawCID)
+        walk.created(updated.rawCID)
+        return DictionaryUpdate(header: updated, cidChanges: walk.cidChanges)
     }
 }
 
-/// The CIDs an update replaced and created, and how it moved the count.
-struct UpdateLedger {
-    var net: [String: Int] = [:]
-    var count = 0
-
-    mutating func replaced(_ cid: String) { add(cid, -1) }
-    mutating func created(_ cid: String) { add(cid, 1) }
-
-    private mutating func add(_ cid: String, _ change: Int) {
-        let total = net[cid, default: 0] + change
-        net[cid] = total == 0 ? nil : total
-    }
-}
-
-/// The walk behind `updating`, over the radix nodes beneath a dictionary.
-enum UpdateWalk<H: RadixHeader> {
+/// The walk behind `updating`, over the radix nodes beneath a dictionary:
+/// the fetcher it reads through, and what it has changed so far.
+struct UpdateWalk<H: RadixHeader> {
     typealias N = H.NodeType
     typealias V = N.ValueType
     typealias Decide = (String, V?) throws -> KeyChange<V>
@@ -104,232 +93,210 @@ enum UpdateWalk<H: RadixHeader> {
     /// A key on its way down, and its change once its value has been read.
     struct Entry {
         let key: String
-        let chars: [Character]
+        let bytes: [UInt8]
         var change: KeyChange<V>?
-
-        init(key: String) {
-            self.key = key
-            self.chars = Array(key)
-        }
     }
 
     enum Outcome {
-        case same
-        case header(H)
-        case gone
-    }
-
-    enum NodeOutcome {
         case same
         case node(N)
         case gone
     }
 
-    /// Entries by their character at `offset`; every entry has one there.
-    static func grouped(_ entries: [Entry], at offset: Int) -> [Character: [Entry]] {
-        var groups: [Character: [Entry]] = [:]
-        for entry in entries { groups[entry.chars[offset], default: []].append(entry) }
-        return groups
+    let fetcher: Fetcher
+    private(set) var cidChanges: [String: Int] = [:]
+    /// Keys inserted less keys deleted.
+    private(set) var count = 0
+
+    init(fetcher: Fetcher) { self.fetcher = fetcher }
+
+    /// A byte that is a Character of its own, as the trie keys its children:
+    /// printable ASCII, not a control byte ("\r\n" is one Character).
+    static func isPrintableASCII(_ byte: UInt8) -> Bool { (0x20...0x7E).contains(byte) }
+
+    mutating func replaced(_ cid: String) { tally(cid, -1) }
+    mutating func created(_ cid: String) { tally(cid, 1) }
+
+    private mutating func tally(_ cid: String, _ change: Int) {
+        let total = cidChanges[cid, default: 0] + change
+        cidChanges[cid] = total == 0 ? nil : total
     }
 
-    /// How many characters of `prefix` the key matches from `offset`.
-    static func matched(_ chars: [Character], from offset: Int, _ prefix: [Character]) -> Int {
-        var length = 0
-        while length < prefix.count, offset + length < chars.count, chars[offset + length] == prefix[length] {
-            length += 1
-        }
-        return length
-    }
-
-    static func loaded(_ header: H, fetcher: Fetcher) async throws -> N {
-        guard header.encryptionInfo == nil else { throw TransformErrors.transformFailed("updating an encrypted node") }
-        if let node = header.node { return node }
-        return try await header.fetchAndDecodeNode(fetcher: fetcher)
-    }
-
-    /// The change for a key that holds no value: kept or inserted.
-    static func decideAbsent(_ entry: Entry, _ change: Decide, _ ledger: inout UpdateLedger) throws -> KeyChange<V> {
-        if let decided = entry.change { return decided }
-        let decided = try change(entry.key, nil)
-        switch decided {
-        case .keep: break
-        case .insert: ledger.count += 1
-        case .update, .delete: throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(entry.key)'")
-        }
-        return decided
-    }
-
-    /// The inserts among entries whose keys hold no value.
-    static func absent(_ entries: [Entry], _ change: Decide, _ ledger: inout UpdateLedger) throws -> [Entry] {
-        var inserts: [Entry] = []
-        for entry in entries {
-            var entry = entry
-            entry.change = try decideAbsent(entry, change, &ledger)
-            if case .insert = entry.change { inserts.append(entry) }
-        }
-        return inserts
-    }
-
-    /// `entries` applied beneath `header`, whose node begins at `offset`.
-    static func update(
-        _ header: H, _ entries: [Entry], offset: Int, fetcher: Fetcher,
-        _ change: Decide, _ ledger: inout UpdateLedger
-    ) async throws -> Outcome {
-        let node = try await loaded(header, fetcher: fetcher)
-        switch try await update(node, entries, offset: offset, fetcher: fetcher, change, &ledger) {
-        case .same:
-            return .same
-        case .gone:
-            ledger.replaced(header.rawCID)
-            return .gone
-        case .node(let updated):
-            ledger.replaced(header.rawCID)
-            return .header(try hashed(updated, &ledger))
-        }
-    }
-
-    static func hashed(_ node: N, _ ledger: inout UpdateLedger) throws -> H {
+    mutating func hashed(_ node: N) throws -> H {
         let header = try H(node: node)
-        ledger.created(header.rawCID)
+        created(header.rawCID)
         return header
     }
 
-    static func update(
-        _ node: N, _ entries: [Entry], offset: Int, fetcher: Fetcher,
-        _ change: Decide, _ ledger: inout UpdateLedger
-    ) async throws -> NodeOutcome {
-        let prefix = Array(node.prefix)
-        let end = offset + prefix.count
-        var exact: Entry?
-        var beneath: [Entry] = []
-        var diverging: [Entry] = []
-        var split = Int.max
-        for entry in entries {
-            let length = matched(entry.chars, from: offset, prefix)
-            if length < prefix.count {
-                // The key leaves this node's prefix: it holds no value.
-                var entry = entry
-                entry.change = try decideAbsent(entry, change, &ledger)
-                guard case .insert = entry.change else { continue }
-                diverging.append(entry)
-                split = min(split, length)
-            } else if entry.chars.count == end {
-                exact = entry
+    func loaded(_ header: H) async throws -> N {
+        guard header.encryptionInfo == nil else { throw TransformErrors.transformFailed("updating an encrypted node") }
+        let node = if let node = header.node { node } else { try await header.fetchAndDecodeNode(fetcher: fetcher) }
+        guard node.prefix.utf8.allSatisfy(Self.isPrintableASCII) else { throw TransformErrors.transformFailed("prefix '\(node.prefix)' is not printable ASCII") }
+        return node
+    }
+
+    /// The change for a key that holds no value: kept or inserted.
+    mutating func absent(_ entry: inout Entry, _ change: Decide) throws -> Bool {
+        if entry.change == nil {
+            let decided = try change(entry.key, nil)
+            switch decided {
+            case .keep: break
+            case .insert: count += 1
+            case .update, .delete:
+                throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(entry.key)'")
+            }
+            entry.change = decided
+        }
+        if case .insert = entry.change { return true }
+        return false
+    }
+
+    /// `entries` (sorted, all sharing their first `offset` bytes) applied to
+    /// the children beneath that point, each child picked by the entry's
+    /// byte at `offset`. Whether any child changed.
+    mutating func update(
+        _ children: inout [Character: H], _ entries: ArraySlice<Entry>, at offset: Int, _ change: Decide
+    ) async throws -> Bool {
+        var changed = false
+        var start = entries.startIndex
+        while start < entries.endIndex {
+            let byte = entries[start].bytes[offset]
+            var end = start + 1
+            while end < entries.endIndex, entries[end].bytes[offset] == byte { end += 1 }
+            let char = Character(Unicode.Scalar(byte))
+            if let child = children[char] {
+                switch try await update(loaded(child), entries[start..<end], at: offset, change) {
+                case .same:
+                    break
+                case .node(let updated):
+                    replaced(child.rawCID)
+                    children[char] = try hashed(updated)
+                    changed = true
+                case .gone:
+                    replaced(child.rawCID)
+                    children[char] = nil
+                    changed = true
+                }
             } else {
-                beneath.append(entry)
+                var inserts: [Entry] = []
+                for var entry in entries[start..<end] where try absent(&entry, change) { inserts.append(entry) }
+                if !inserts.isEmpty {
+                    children[char] = try build(inserts[...], at: offset)
+                    changed = true
+                }
+            }
+            start = end
+        }
+        return changed
+    }
+
+    /// `entries` applied to `node`, whose prefix begins at `offset`.
+    mutating func update(
+        _ node: N, _ entries: ArraySlice<Entry>, at offset: Int, _ change: Decide
+    ) async throws -> Outcome {
+        let prefix = Array(node.prefix.utf8)
+        let end = offset + prefix.count
+        var entries = entries
+        var split = Int.max
+        var exact: Int?
+        var beneath = entries.endIndex..<entries.endIndex
+        for index in entries.indices {
+            let bytes = entries[index].bytes
+            var matched = 0
+            while matched < prefix.count, offset + matched < bytes.count, bytes[offset + matched] == prefix[matched] {
+                matched += 1
+            }
+            if matched < prefix.count {
+                // The key leaves the prefix: it holds no value here.
+                if try absent(&entries[index], change) { split = min(split, matched) }
+            } else if bytes.count == end {
+                exact = index
+            } else {
+                // Keys holding the whole prefix are one run of the sorted entries.
+                if beneath.isEmpty { beneath = index..<index }
+                beneath = beneath.lowerBound..<(index + 1)
             }
         }
 
-        if !diverging.isEmpty {
+        if split < prefix.count {
             // An insert leaves the prefix: the node splits where the first
-            // one does, its own part beneath the split as a child.
-            let head = String(prefix[..<split])
-            let tail = N(prefix: String(prefix[split...]), value: node.value, children: node.children)
-            var value: V?
-            var below: [Entry] = []
-            for entry in diverging + (exact.map { [$0] } ?? []) + beneath {
-                if entry.chars.count == offset + split, case .insert(let inserted)? = entry.change {
-                    value = inserted
-                } else {
-                    below.append(entry)
-                }
+            // one does, its own part beneath the split as a child, and the
+            // entries are applied to the head the split makes.
+            let tail = try hashed(N(prefix: String(decoding: prefix[split...], as: UTF8.self), value: node.value, children: node.children))
+            let head = N(prefix: String(decoding: prefix[..<split], as: UTF8.self), value: nil, children: [Character(Unicode.Scalar(prefix[split])): tail])
+            return switch try await update(head, entries, at: offset, change) {
+            case .same: .node(head)
+            case let outcome: outcome
             }
-            var children: [Character: H] = [:]
-            let tailChar = prefix[split]
-            for (char, group) in grouped(below, at: offset + split) {
-                if char == tailChar {
-                    switch try await update(tail, group, offset: offset + split, fetcher: fetcher, change, &ledger) {
-                    case .same: children[char] = try hashed(tail, &ledger)
-                    case .node(let updated): children[char] = try hashed(updated, &ledger)
-                    case .gone: break
-                    }
-                } else {
-                    children[char] = try build(group, offset: offset + split, &ledger)
-                }
-            }
-            if children[tailChar] == nil, !below.contains(where: { $0.chars[offset + split] == tailChar }) {
-                children[tailChar] = try hashed(tail, &ledger)
-            }
-            return try await normalized(prefix: head, value: value, children: children, fetcher: fetcher, &ledger)
         }
 
         var value = node.value
         var changed = false
-        if let exact {
-            let decided = try exact.change ?? change(exact.key, value)
-            switch decided {
+        if let exact, let decided = entries[exact].change {
+            // Decided where it left a longer prefix this node split: an
+            // insert already counted.
+            if case .insert(let inserted) = decided {
+                value = inserted
+                changed = true
+            }
+        } else if let exact {
+            let entry = entries[exact]
+            switch try change(entry.key, value) {
             case .keep:
                 break
             case .insert(let inserted):
-                guard value == nil else { throw ProofErrors.invalidProofType("insertion proof on existing value at '\(exact.key)'") }
+                guard value == nil else { throw ProofErrors.invalidProofType("insertion proof on existing value at '\(entry.key)'") }
                 value = inserted
-                ledger.count += 1
+                count += 1
                 changed = true
             case .update(let updated):
-                guard value != nil else { throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(exact.key)'") }
+                guard value != nil else { throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(entry.key)'") }
                 value = updated
                 changed = true
             case .delete:
-                guard value != nil else { throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(exact.key)'") }
+                guard value != nil else { throw ProofErrors.invalidProofType("deletion/mutation proof on non-existent key '\(entry.key)'") }
                 value = nil
-                ledger.count -= 1
+                count -= 1
                 changed = true
             }
         }
         var children = node.children
-        for (char, group) in grouped(beneath, at: end) {
-            if let child = children[char] {
-                switch try await update(child, group, offset: end, fetcher: fetcher, change, &ledger) {
-                case .same: continue
-                case .header(let updated): children[char] = updated
-                case .gone: children[char] = nil
-                }
-            } else {
-                let inserts = try absent(group, change, &ledger)
-                if inserts.isEmpty { continue }
-                children[char] = try build(inserts, offset: end, &ledger)
-            }
-            changed = true
-        }
+        if try await update(&children, entries[beneath], at: end, change) { changed = true }
         guard changed else { return .same }
-        return try await normalized(prefix: node.prefix, value: value, children: children, fetcher: fetcher, &ledger)
-    }
 
-    /// The node a prefix, value and children make: none when it holds
-    /// nothing, merged with its child when it holds no value and one child.
-    static func normalized(
-        prefix: String, value: V?, children: [Character: H], fetcher: Fetcher, _ ledger: inout UpdateLedger
-    ) async throws -> NodeOutcome {
+        // A node holding no value keeps two children or more: with one, it
+        // merges with that child; with none, it is gone.
         if value != nil || children.count > 1 {
-            return .node(N(prefix: prefix, value: value, children: children))
+            return .node(N(prefix: node.prefix, value: value, children: children))
         }
         guard let only = children.first?.value else { return .gone }
-        let child = try await loaded(only, fetcher: fetcher)
-        ledger.replaced(only.rawCID)
-        return .node(N(prefix: prefix + child.prefix, value: child.value, children: child.children))
+        let child = try await loaded(only)
+        replaced(only.rawCID)
+        return .node(N(prefix: node.prefix + child.prefix, value: child.value, children: child.children))
     }
 
-    /// A new subtree holding the inserts, whose keys share their character
-    /// at `offset`.
-    static func build(_ inserts: [Entry], offset: Int, _ ledger: inout UpdateLedger) throws -> H {
-        let first = inserts[0].chars
-        var end = first.count
-        for entry in inserts.dropFirst() {
-            end = offset + matched(entry.chars, from: offset, Array(first[offset..<end]))
-        }
+    /// A new subtree holding `inserts` (sorted, decided inserts, all sharing
+    /// their byte at `offset`).
+    mutating func build(_ inserts: ArraySlice<Entry>, at offset: Int) throws -> H {
+        // Sorted, the first and last keys share what all of them share.
+        let first = inserts.first!.bytes, last = inserts.last!.bytes
+        var end = offset
+        while end < first.count, end < last.count, first[end] == last[end] { end += 1 }
         var value: V?
-        var below: [Entry] = []
-        for entry in inserts {
-            if entry.chars.count == end, case .insert(let inserted)? = entry.change {
-                value = inserted
-            } else {
-                below.append(entry)
-            }
+        var rest = inserts
+        if first.count == end, case .insert(let inserted)? = inserts.first!.change {
+            value = inserted
+            rest = rest.dropFirst()
         }
         var children: [Character: H] = [:]
-        for (char, group) in grouped(below, at: end) {
-            children[char] = try build(group, offset: end, &ledger)
+        var start = rest.startIndex
+        while start < rest.endIndex {
+            let byte = rest[start].bytes[end]
+            var stop = start + 1
+            while stop < rest.endIndex, rest[stop].bytes[end] == byte { stop += 1 }
+            children[Character(Unicode.Scalar(byte))] = try build(rest[start..<stop], at: end)
+            start = stop
         }
-        return try hashed(N(prefix: String(first[offset..<end]), value: value, children: children), &ledger)
+        return try hashed(N(prefix: String(decoding: first[offset..<end], as: UTF8.self), value: value, children: children))
     }
 }

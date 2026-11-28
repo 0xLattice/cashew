@@ -280,6 +280,38 @@ subtrees keep their existing headers and CIDs. The optional `keyProvider`
 re-encrypts rewritten nodes whose originals were encrypted (see
 [Transforms on encrypted trees](encryption.md#transforms-on-encrypted-trees)).
 
+### Reading and writing keys in one walk
+
+A transform needs every node it rewrites already loaded, so reading and then
+writing a dictionary's keys takes three walks: `resolve` to read the values,
+`proof` to check the writes and load what a delete's collapse needs, then
+`transform`. `updating(keys:fetcher:_:)`
+(`Sources/cashew/Transform/MerkleDictionary+updating.swift`) does it in one:
+
+```swift
+let update = try await accounts.updating(keys: owners, fetcher: fetcher) { key, balance in
+    balance.map { .update($0 + 1) } ?? .insert(1)
+}
+// update.header: the new dictionary. update.cidChanges: CID → net count.
+```
+
+The closure gets each distinct key's value, or nil when the key is absent, and
+returns a `KeyChange`: `keep`, `insert`, `update` or `delete`. The walk goes
+down once, serially, fetching a node only when it reaches one that is not
+loaded. On the way back up it hashes each changed node once, after its
+children. It gives the trie `transform` gives for the same writes. It refuses
+what `proof` refuses, with the same `ProofErrors.invalidProofType`: an insert on
+a key that holds a value, an update or delete on one that holds none, and any
+write to the empty key. `cidChanges` nets, per CID, how many more times the CID
+appears in the new trie than in the old one.
+
+Keys are compared byte for byte. The walk sorts them once, so the keys beneath
+any node are one run of the sorted list, and the order the caller gives them in
+changes nothing. That needs each byte to be a `Character` of its own, which
+printable ASCII (`0x20`...`0x7E`) is: any other key is refused, and so is
+reaching a node whose prefix holds any other byte. It takes flat keys only, with no nested
+dictionaries, and refuses encrypted nodes.
+
 ## The query language
 
 cashew ships a small pipe-delimited query language over any `Node`. The pipeline

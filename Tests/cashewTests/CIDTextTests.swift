@@ -101,4 +101,19 @@ struct CIDTextTests {
             #expect(canonicalCID("b" + text.dropFirst()) == libraryCanonicalCID("b" + text.dropFirst()))
         }
     }
+
+    @Test("A standard CID's digest and its text convert exactly, and only its canonical text has a digest")
+    func standardDigestRoundTrip() throws {
+        var rng = SystemRandomNumberGenerator()
+        for _ in 0..<500 {
+            let digest = randomBytes(32, &rng)
+            let text = standardText(digest)
+            #expect(standardCIDText(digest: digest) == text)
+            #expect(standardCIDDigest(text) == digest)
+            #expect(standardCIDDigest(text.uppercased()) == nil)
+            #expect(standardCIDDigest(String(text.dropLast())) == nil)
+            let raw = try CID(version: .v1, codec: .raw, multihash: Multihash(raw: Data(digest), hashedWith: .sha2_256))
+            #expect(standardCIDDigest(raw.toBaseEncodedString) == nil)
+        }
+    }
 }

@@ -74,6 +74,19 @@ func canonicalDagCBORSHA256Digest(_ text: String) -> [UInt8]? {
     return digest
 }
 
+/// The 32-byte digest of the standard CID (CIDv1, dag-cbor, sha2-256) that
+/// `text` is the canonical text of; nil for any other text. The inverse of
+/// ``standardCIDText(digest:)``.
+public func standardCIDDigest(_ text: String) -> [UInt8]? {
+    canonicalDagCBORSHA256Digest(text)
+}
+
+/// The canonical text of the standard CID with `digest`, 32 bytes.
+public func standardCIDText(digest: [UInt8]) -> String {
+    precondition(digest.count == 32, "a standard CID's digest is 32 bytes")
+    return base32Multibase([0x01, 0x71, 0x12, 0x20] + digest)
+}
+
 /// Whether `data` hashes to the digest `rawCID` names, when `rawCID` is the
 /// canonical text of a CIDv1, dag-cbor, sha2-256 CID; nil for any other
 /// text, which takes a general check. No CID is parsed.

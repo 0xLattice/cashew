@@ -74,6 +74,14 @@ func canonicalDagCBORSHA256Digest(_ text: String) -> [UInt8]? {
     return digest
 }
 
+/// Whether `data` hashes to the digest `rawCID` names, when `rawCID` is the
+/// canonical text of a CIDv1, dag-cbor, sha2-256 CID; nil for any other
+/// text, which takes a general check. No CID is parsed.
+public func standardCIDMatches(_ data: Data, _ rawCID: String) -> Bool? {
+    guard let digest = canonicalDagCBORSHA256Digest(rawCID) else { return nil }
+    return SHA256.hash(data: data).elementsEqual(digest)
+}
+
 /// Whether `text` is that canonical text, passing each digest byte and its
 /// index to `digestByte` as it is read.
 @inline(__always)
@@ -310,8 +318,8 @@ func verifyContentAddress(_ data: Data, matches rawCID: String) throws {
     // The standard shape, spelled canonically: its text is its digest, so
     // compare digests without parsing the CID. Any other text, including
     // another spelling of the same CID, takes the general path.
-    if let digest = canonicalDagCBORSHA256Digest(rawCID) {
-        guard SHA256.hash(data: data).elementsEqual(digest) else { throw DataErrors.cidMismatch }
+    if let matches = standardCIDMatches(data, rawCID) {
+        guard matches else { throw DataErrors.cidMismatch }
         return
     }
     let expectedCID = try CID(rawCID)

@@ -89,6 +89,10 @@ byte length, then lexicographically). The serialization is therefore
 canonical: the same logical node always produces the same bytes, and so the
 same CID, on every platform.
 
+A `Data` field is written as base64 text, the layout existing CIDs depend
+on. A field declared as `DagCBORByteString` is written as a CBOR byte string
+(major type 2) and read from nothing else, so it costs its own length.
+
 The radix and dictionary structures reinforce this by encoding their child
 maps as a `children` array of `SortedEntry { key, value }` sorted by key
 (`Sources/cashew/MerkleDataStructures/SortedEntry.swift`), which avoids

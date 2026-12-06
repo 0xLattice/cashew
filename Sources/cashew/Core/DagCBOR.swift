@@ -1,6 +1,29 @@
 @_exported import DagCBORKit
 import Foundation
 
+/// Bytes that DAG-CBOR writes as a byte string (major type 2), and reads
+/// from nothing else.
+///
+/// `Data` is written as base64 text, a layout existing CIDs depend on. A
+/// field that should cost its own size on the wire, not four thirds of it,
+/// is declared as this type instead. Other coders see the `Data` inside.
+public struct DagCBORByteString: Codable, Equatable, Hashable, Sendable {
+    public let bytes: Data
+
+    public init(_ bytes: Data) {
+        self.bytes = bytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        bytes = try decoder.singleValueContainer().decode(Data.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(bytes)
+    }
+}
+
 public struct DagCBOR {
     fileprivate enum CBORValue {
         case uint(UInt64)
@@ -493,6 +516,10 @@ private struct CBORKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContaine
     }
 
     mutating func encode<T>(_ value: T, forKey key: Key) throws where T: Encodable {
+        if let byteString = value as? DagCBORByteString {
+            try encodeCBORValue(.bytes(byteString.bytes), forKey: key)
+            return
+        }
         if let data = value as? Data {
             // Compatibility: JSONEncoder encoded Data as a base64 text string,
             // and existing CIDs depend on that layout. Do not encode major-2 bytes here.
@@ -624,6 +651,10 @@ private struct CBORUnkeyedEncodingContainer: UnkeyedEncodingContainer {
             try encodeCBORValue(.string(data.base64EncodedString()))
             return
         }
+        if let byteString = value as? DagCBORByteString {
+            try encodeCBORValue(.bytes(byteString.bytes))
+            return
+        }
         let index = count
         let child = storage.appendChild(codingPath: codingPath)
         try value.encode(to: DagCBOREncoder(storage: child, codingPath: codingPath + [DagCBORCodingKey(intValue: index)!]))
@@ -739,6 +770,10 @@ private struct CBORSingleValueEncodingContainer: SingleValueEncodingContainer {
             // Compatibility: JSONEncoder encoded Data as a base64 text string,
             // and existing CIDs depend on that layout. Do not encode major-2 bytes here.
             try storage.setValue(.string(data.base64EncodedString()), codingPath: codingPath)
+            return
+        }
+        if let byteString = value as? DagCBORByteString {
+            try storage.setValue(.bytes(byteString.bytes), codingPath: codingPath)
             return
         }
         try value.encode(to: DagCBOREncoder(storage: storage, codingPath: codingPath))
@@ -892,6 +927,9 @@ private struct CBORKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingContaine
         let value = try value(forKey: key)
         if type == Data.self {
             return try decodeData(value, codingPath: codingPath + [key]) as! T
+        }
+        if type == DagCBORByteString.self {
+            return try decodeByteString(value, codingPath: codingPath + [key]) as! T
         }
         return try T(from: DagCBORDecoder(value: value, codingPath: codingPath + [key]))
     }
@@ -1050,6 +1088,9 @@ private struct CBORUnkeyedDecodingContainer: UnkeyedDecodingContainer {
         if type == Data.self {
             return try decodeData(value, codingPath: path) as! T
         }
+        if type == DagCBORByteString.self {
+            return try decodeByteString(value, codingPath: path) as! T
+        }
         return try T(from: DagCBORDecoder(value: value, codingPath: path))
     }
 
@@ -1182,6 +1223,9 @@ private struct CBORSingleValueDecodingContainer: SingleValueDecodingContainer {
         if type == Data.self {
             return try decodeData(value, codingPath: codingPath) as! T
         }
+        if type == DagCBORByteString.self {
+            return try decodeByteString(value, codingPath: codingPath) as! T
+        }
         return try T(from: DagCBORDecoder(value: value, codingPath: codingPath))
     }
 }
@@ -1274,6 +1318,13 @@ private func decodeDouble<T>(_ value: DagCBOR.CBORValue, type: T.Type, codingPat
         throw typeMismatch(type, value: value, codingPath: codingPath)
     }
     return decoded
+}
+
+private func decodeByteString(_ value: DagCBOR.CBORValue, codingPath: [CodingKey]) throws -> DagCBORByteString {
+    guard case .bytes(let bytes) = value else {
+        throw typeMismatch(DagCBORByteString.self, value: value, codingPath: codingPath)
+    }
+    return DagCBORByteString(bytes)
 }
 
 private func decodeData(_ value: DagCBOR.CBORValue, codingPath: [CodingKey]) throws -> Data {

@@ -76,7 +76,7 @@ public extension MerkleDictionary {
         // Recursively traverse children
         for (_, child) in node.children {
             guard let childNode = child.node else { throw DataErrors.nodeNotAvailable }
-            try collectKeys(from: childNode, currentPath: fullPath, into: &keys)
+            try deep { try collectKeys(from: childNode, currentPath: fullPath, into: &keys) }
         }
     }
     
@@ -91,7 +91,7 @@ public extension MerkleDictionary {
         // Recursively traverse children
         for (_, child) in node.children {
             guard let childNode = child.node else { throw DataErrors.nodeNotAvailable }
-            try collectKeysAndValues(from: childNode, currentPath: fullPath, into: &keysAndValues)
+            try deep { try collectKeysAndValues(from: childNode, currentPath: fullPath, into: &keysAndValues) }
         }
     }
 
@@ -174,7 +174,7 @@ public extension MerkleDictionary {
 
         for char in node.children.keys.sorted() {
             guard let childNode = node.children[char]?.node else { throw DataErrors.nodeNotAvailable }
-            try collectKeysSorted(from: childNode, currentPath: fullPath, limit: limit, after: after, into: &result)
+            try deep { try collectKeysSorted(from: childNode, currentPath: fullPath, limit: limit, after: after, into: &result) }
             if result.count >= limit { return }
         }
     }
@@ -197,7 +197,7 @@ public extension MerkleDictionary {
 
         for char in node.children.keys.sorted() {
             guard let childNode = node.children[char]?.node else { throw DataErrors.nodeNotAvailable }
-            try collectKeysAndValuesSorted(from: childNode, currentPath: fullPath, limit: limit, after: after, into: &result)
+            try deep { try collectKeysAndValuesSorted(from: childNode, currentPath: fullPath, limit: limit, after: after, into: &result) }
             if result.count >= limit { return }
         }
     }

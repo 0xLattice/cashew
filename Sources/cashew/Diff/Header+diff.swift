@@ -4,7 +4,7 @@ public extension Header {
         guard let oldNode = old.node, let newNode = node else {
             return CashewDiff()
         }
-        return newNode.diff(from: oldNode)
+        return deep { newNode.diff(from: oldNode) }
     }
 
     func diff(from old: Self, fetcher: Fetcher) async throws -> CashewDiff {
@@ -21,7 +21,7 @@ public extension Header where NodeType: MerkleDictionary, NodeType.ValueType: Lo
         guard let oldNode = old.node, let newNode = node else {
             return CashewDiff()
         }
-        return try newNode.diff(from: oldNode)
+        return try deep { try newNode.diff(from: oldNode) }
     }
 
     func diff(from old: Self, fetcher: Fetcher) async throws -> CashewDiff {

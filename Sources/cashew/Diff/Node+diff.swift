@@ -41,7 +41,7 @@ func diffHeaders(_ old: any Header, _ new: any Header) -> CashewDiff {
               let newNode = newH.node else {
             return CashewDiff()
         }
-        return newNode.diff(from: oldNode)
+        return deep { newNode.diff(from: oldNode) }
     }
     return open(old)
 }

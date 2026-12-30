@@ -296,7 +296,8 @@ struct UpdateWalk<H: RadixHeader> {
             let byte = rest[start].bytes[end]
             var stop = start + 1
             while stop < rest.endIndex, rest[stop].bytes[end] == byte { stop += 1 }
-            children[Character(Unicode.Scalar(byte))] = try build(rest[start..<stop], at: end)
+            let below = rest[start..<stop]
+            children[Character(Unicode.Scalar(byte))] = try deep { try build(below, at: end) }
             start = stop
         }
         return try hashed(N(prefix: String(decoding: first[offset..<end], as: UTF8.self), value: value, children: children))

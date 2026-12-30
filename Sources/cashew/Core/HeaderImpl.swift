@@ -65,8 +65,14 @@ extension HeaderImpl: Codable where NodeType: Codable {
 /// Heap-allocated wrapper that lets value-type ``Header`` structs hold a
 /// potentially large ``Node`` by reference, avoiding repeated copies.
 public final class Box<T: Sendable>: Sendable {
-   let boxed: T
-   init(_ thingToBox: T) { boxed = thingToBox }
+    let boxed: T
+    init(_ thingToBox: T) { boxed = thingToBox }
+
+    /// A node holds its children's boxes, so letting go of a deep tree lets
+    /// go of one box inside another, a level at a time.
+    deinit {
+        if stackIsLow() { releaseOnFreshStack(boxed) }
+    }
 }
 
 extension Box: Codable where T: Codable {

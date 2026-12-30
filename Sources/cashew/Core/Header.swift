@@ -271,7 +271,7 @@ public extension Header {
 
     func encrypt(encryption: ArrayTrie<EncryptionStrategy>) throws -> Self {
         guard let node = node else { throw DataErrors.nodeNotAvailable }
-        let encryptedNode = try node.encrypt(encryption: encryption)
+        let encryptedNode = try deep({ try node.encrypt(encryption: encryption) })
         return try Self(node: encryptedNode)
     }
 
@@ -308,7 +308,7 @@ public extension Header {
     func transform(transforms: ArrayTrie<Transform>, keyProvider: KeyProvider?) throws -> Self? {
         if transforms.isEmpty { return self }
         guard let node = node else { throw DataErrors.nodeNotAvailable }
-        guard let result = try node.transform(transforms: transforms, keyProvider: keyProvider) else { return nil }
+        guard let result = try deep({ try node.transform(transforms: transforms, keyProvider: keyProvider) }) else { return nil }
         return try reEncryptIfNeeded(node: result, keyProvider: keyProvider)
     }
 

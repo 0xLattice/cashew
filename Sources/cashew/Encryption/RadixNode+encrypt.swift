@@ -74,12 +74,12 @@ extension RadixHeader {
         let override = overrides.get([node.prefix]) ?? overrides.valuesAlongPath(node.prefix).last?.1
         if let override {
             let remaining = overrides.traverse(path: node.prefix)
-            let encryptedNode = try node.encryptWithStrategy(override, overrides: remaining)
+            let encryptedNode = try deep({ try node.encryptWithStrategy(override, overrides: remaining) })
             return try Self(node: encryptedNode, key: override.key)
         }
 
         let traversed = overrides.traverse(path: node.prefix)
-        let encryptedNode = try node.encryptWithStrategy(.recursive(key), overrides: (traversed?.allValues().isEmpty ?? true) ? nil : traversed)
+        let encryptedNode = try deep({ try node.encryptWithStrategy(.recursive(key), overrides: (traversed?.allValues().isEmpty ?? true) ? nil : traversed) })
         return try Self(node: encryptedNode, key: key)
     }
 }

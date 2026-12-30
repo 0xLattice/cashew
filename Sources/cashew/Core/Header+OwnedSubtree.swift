@@ -25,12 +25,12 @@ public extension Header {
         for property in node.properties() {
             guard let child = node.get(property: property) else { continue }
             childEdges[child.rawCID, default: 0] += 1
-            child.walkOwnedSubtree(visited: &visited, visit: visit)
+            deep { child.walkOwnedSubtree(visited: &visited, visit: visit) }
         }
         if let radixNode = node as? any RadixNode,
            let child = radixNode.value as? any Header {
             childEdges[child.rawCID, default: 0] += 1
-            child.walkOwnedSubtree(visited: &visited, visit: visit)
+            deep { child.walkOwnedSubtree(visited: &visited, visit: visit) }
         }
         visit(parent, childEdges)
     }

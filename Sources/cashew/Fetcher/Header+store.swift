@@ -75,11 +75,13 @@ extension Header {
         guard visited.insert(rawCID).inserted else { return }
         guard let node else { throw DataErrors.nodeNotAvailable }
         entries[rawCID] = try verifiedSerializedDataForStorage(keyProvider: keyProvider)
-        try node.collectVolumeEntries(
-            into: &entries,
-            visited: &visited,
-            keyProvider: keyProvider
-        )
+        try deep {
+            try node.collectVolumeEntries(
+                into: &entries,
+                visited: &visited,
+                keyProvider: keyProvider
+            )
+        }
     }
 
     func storeSelectedVolumes(

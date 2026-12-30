@@ -24,7 +24,7 @@ public extension RadixNode {
         for childChar in traversedTransforms.childCharacters() {
             guard let traversedChild = traversedTransforms.traverseChild(childChar) else { throw TransformErrors.transformFailed("failed to traverse child '\(childChar)' in insertAll") }
             if traversedChild.isEmpty { throw TransformErrors.transformFailed("empty traversed child for '\(childChar)' in insertAll") }
-            newProperties[childChar] = try ChildType(node: insertAll(childChar: childChar, transforms: traversedChild))
+            newProperties[childChar] = try ChildType(node: deep({ try insertAll(childChar: childChar, transforms: traversedChild) }))
         }
         if hasNestedWrites(at: childPrefix, in: transforms) {
             throw TransformErrors.invalidKey("nested write beneath missing key '\(childPrefix)'")
@@ -114,7 +114,7 @@ public extension RadixNode {
         }
 
         guard let childNode = child.node else { throw TransformErrors.missingData("child node not loaded for '\(childChar)' at prefix '\(prefix)'") }
-        guard let newChild = try childNode.transform(transforms: traversedChild, keyProvider: keyProvider) else {
+        guard let newChild = try deep({ try childNode.transform(transforms: traversedChild, keyProvider: keyProvider) }) else {
             var newChildren = children
             newChildren.removeValue(forKey: childChar)
             if value != nil {
@@ -139,7 +139,7 @@ public extension RadixNode {
             guard let childTransform = traversedChild.traverseChild(childChar) else { throw TransformErrors.transformFailed("failed to traverse child '\(childChar)' in transformPrefixLonger") }
             if childChar == existingNodeChar {
                 existingNodeHandled = true
-                if let newChild = try Self(prefix: String(remainingPrefix), value: value, children: children).transform(transforms: childTransform, keyProvider: keyProvider) {
+                if let newChild = try deep({ try Self(prefix: String(remainingPrefix), value: value, children: children).transform(transforms: childTransform, keyProvider: keyProvider) }) {
                     newChildren[childChar] = try ChildType(node: newChild)
                 }
             } else {
@@ -203,7 +203,7 @@ public extension RadixNode {
         guard let childChar = newKey.first else { return value }
         guard let child = children[childChar] else { return nil }
         guard let childNode = child.node else { throw TransformErrors.missingData("child node not loaded for key '\(String(key))'") }
-        return try childNode.get(key: newKey)
+        return try deep { try childNode.get(key: newKey) }
     }
 
     func deleting(key: ArraySlice<Character>) throws -> Self? {
